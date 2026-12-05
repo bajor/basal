@@ -1,7 +1,7 @@
 """Models with recurrent-state layers (Qwen3.5: Gated DeltaNet / linear attention beside full attention). Since 2.4
 the CUDA graph engine (--mode fast, fast-nocompile) serves Qwen3.5 decoders through basal/gdn_graph.py, which carries
-the recurrent state from the root into every branch; fast-exit, fp8, nvfp4, mps and every other recurrent model stay
-refused from config.json, before any weights are read. --mode fp8 stops before loading on GPUs below compute capability
+the recurrent state from the root into every branch; fast-exit, nvfp4, mps, fp8 at a shape that has not passed its gate
+(tests/test_gdn_fp8.py) and every other recurrent model stay refused from config.json, before any weights are read. --mode fp8 stops before loading on GPUs below compute capability
 8.9. No GPU needed (the graph test at the end runs where CUDA and fla are installed)."""
 import inspect
 import json
@@ -126,8 +126,15 @@ def test_gdn_engine_needs_cuda_and_fla(monkeypatch, qwen35):
 
 @pytest.mark.parametrize("args, words", [(["--mode", "fast-exit"], "--mode fast-exit keeps"),
                                          (["--mode", "fp8"], "--mode fp8"), (["--mode", "nvfp4"], "--mode nvfp4"),
-                                         (["--mode", "fast", "--long-lane", "on"], "--long-lane")])
-def test_server_refuses_qwen35_settings_before_download(monkeypatch, qwen35, args, words):
+                                         (["--mode", "fast", "--long-lane", "on"], "--long-lane"),
+                                         # the engine's refusals, in one line before the download (they came after it,
+                                         # as a ValueError with a traceback)
+                                         (["--mode", "fast", "--state-cache-gb", "4", "--state-cache-dir", "DIR"],
+                                          "--state-cache-dir: not for Qwen3.5 models yet"),
+                                         (["--mode", "fast", "--state-cache-gb", "4", "--state-cache-bits", "8"],
+                                          "--state-cache-bits 8 is for attention keys and values"),
+                                         (["--mode", "fast", "--global-attn", "triton"], "--global-attn triton")])
+def test_server_refuses_qwen35_settings_before_download(monkeypatch, tmp_path, qwen35, args, words):
     monkeypatch.setattr(gdn_module.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(gdn_module, "fla_rule", lambda: object())
 
@@ -135,9 +142,21 @@ def test_server_refuses_qwen35_settings_before_download(monkeypatch, qwen35, arg
         assert metadata_only, "the weights must not be downloaded for a refused model"
         return str(qwen35)
     monkeypatch.setattr(server_module, "resolve", resolve)
-    with pytest.raises(SystemExit, match="Qwen3.5|--mode fast") as e:
+    args = [str(tmp_path / "states") if x == "DIR" else x for x in args]
+    with pytest.raises(SystemExit, match="Remek/basal-omni-pico: ") as e:
         Server(parser().parse_args(["--model", "Remek/basal-omni-pico"] + args))
     assert words in str(e.value)
+
+
+def test_server_refuses_qwen35_in_mps_in_one_line(monkeypatch, qwen35):
+    """basal-serve --mode mps of a Qwen3.5 model (prefix sharing on): one line naming the Mac paths, before the engine
+    is built; it was MPSBackend's ValueError, printed with a traceback."""
+    no_load(monkeypatch)
+    monkeypatch.delenv("BASAL_EXPERIMENTAL_GDN_MPS", raising=False)
+    monkeypatch.setattr(server_module, "resolve", lambda name, revision=None, metadata_only=False: str(qwen35))
+    with pytest.raises(SystemExit, match="--mode mps is not served for Qwen3.5") as e:
+        Server(parser().parse_args(["--model", "Remek/basal-omni-pico", "--mode", "mps", "--no-calibration"]))
+    assert "--mode mlx" in str(e.value)
 
 
 def test_qwen35_long_lane_is_opt_in(monkeypatch, qwen35):
@@ -167,6 +186,42 @@ def test_qwen35_long_lane_is_opt_in(monkeypatch, qwen35):
         Server(parser().parse_args(alone))
     with pytest.raises(SystemExit, match="--long-lane-gdn on needs the long lane"):
         Server(parser().parse_args(alone + ["--long-lane", "off"]))
+
+
+@pytest.mark.parametrize("mode", ["fast", "fast-nocompile", "fp8"])
+@pytest.mark.parametrize("flag, words", [
+    ({"two_way": True}, "read two-way"),
+    ({"two_way": {"max_prompt": 4096}}, "read two-way"),
+    ({"prefix_bidir": True}, "state prefix is read both ways"),
+    ({"dual": {"modes": {"prefix_header": {"prefix_bidir": True}}}}, "state prefix is read both ways"),
+    ({"option_isolation": True}, "isolated blocks"),
+])
+def test_qwen35_refuses_readings_it_cannot_serve_before_download(monkeypatch, qwen35, mode, flag, words):
+    """A Qwen3.5 model whose basal.json asks for a two-way, prefix-bidirectional (dual) or isolated-options reading is
+    refused in the GDN engine, before its weights are downloaded: it served such a model without a word, the server
+    planning two-way prompts (nothing shared between questions) that the engine read one way. Without the flag (or
+    with it false) the server goes on to download the weights."""
+    monkeypatch.setattr(gdn_module.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(gdn_module, "fla_rule", lambda: object())
+
+    class Downloaded(Exception):
+        pass
+
+    def resolve(name, revision=None, metadata_only=False):
+        if not metadata_only:
+            raise Downloaded
+        return str(qwen35)
+    monkeypatch.setattr(server_module, "resolve", resolve)
+    args = ["--model", "Remek/basal-omni-pico", "--mode", mode]
+    meta = qwen35 / "basal.json"
+    meta.write_text(json.dumps(flag), encoding="utf-8")
+    with pytest.raises(SystemExit, match="Remek/basal-omni-pico: ") as e:
+        Server(parser().parse_args(args))
+    assert words in str(e.value) and "read one way only" in str(e.value)
+    meta.write_text(json.dumps({k: False for k in flag if k != "dual"}), encoding="utf-8")  # (dual: no reading flag)
+    if mode != "fp8":  # (fp8 then goes on to its gated shapes, which this config has none of)
+        with pytest.raises(Downloaded):
+            Server(parser().parse_args(args))
 
 
 @pytest.mark.parametrize("mode", ["fast", "fast-nocompile"])
@@ -359,10 +414,61 @@ def test_state_cache_continues_a_growing_state(monkeypatch, tmp_path, grow):
     assert be.state_cache.get(be.state_cache.key(longer))[0][0].shape[1] == len(longer)
     edited = ROOT[:40] + [19] + ROOT[41:] + [14]
     assert max_dp(be.run_shared([qs(edited)]), plain.run_shared([qs(edited)[:2]])) < 1e-5
-    assert be.state_cache.stats()["entries"] == 2
+    st = be.state_cache.stats()
+    assert st["entries"] == 2 and st["prefix_hits"] == 1
 
 
-TEMPLATE = [1, 2, 3, 4, 5, 6, 7, 8, 9, 2, 3]  # 11 tokens: chat template, system prompt and the user header
+def test_a_match_ending_inside_its_entry_falls_back_to_a_shorter_whole_state(monkeypatch, tmp_path):
+    """Given a cached state this one diverges inside, and a shorter cached state it begins with whole, the lookup
+    skips the longer match during the search and continues the shorter entry instead of running the whole state
+    again: the answers equal an uncached engine's, and the reuse is counted once."""
+    tiny_qwen35(tmp_path / "tiny")
+    plain = gdn_backend(monkeypatch, tmp_path / "tiny")
+    be = gdn_backend(monkeypatch, tmp_path / "tiny", state_cache_gb=0.01)
+    be.state_cache.BLOCK = 16  # (256-token blocks in serving; the tiny model's states are short)
+    qs = lambda root: ([root + [20 + q, 30, 31] for q in range(3)], [[40, 41, 42]] * 3, len(root))  # noqa: E731
+    be.run_shared([qs(ROOT[:48] + [50] * 16)])  # a state ROOT diverges inside, at token 48
+    be.run_shared([qs(ROOT[:32])])              # a shorter state ROOT begins with whole
+    assert be.state_cache.stats()["prefix_hits"] == 0
+    got = be.run_shared([qs(ROOT)])
+    assert max_dp(got, plain.run_shared([qs(ROOT)[:2]])) < 1e-5
+    assert be.state_cache.stats()["prefix_hits"] == 1
+
+
+def test_a_second_state_diverging_at_the_same_token_continues_the_base_too(monkeypatch, tmp_path):
+    """The entry a state falls back to is the branch point of the entry passed over for it, so it is kept rather
+    than replaced: a second state diverging at the same token continues it as well. Replacing it served the first
+    branch and left the next one nothing to continue, although the fall-back is the common case here."""
+    tiny_qwen35(tmp_path / "tiny")
+    plain = gdn_backend(monkeypatch, tmp_path / "tiny")
+    be = gdn_backend(monkeypatch, tmp_path / "tiny", state_cache_gb=0.01)
+    be.state_cache.BLOCK = 16  # (256-token blocks in serving; the tiny model's states are short)
+    qs = lambda root: ([root + [20 + q, 30, 31] for q in range(3)], [[40, 41, 42]] * 3, len(root))  # noqa: E731
+    be.run_shared([qs(ROOT[:48] + [50] * 16)])  # a state ROOT diverges inside, at token 48
+    be.run_shared([qs(ROOT[:32])])              # the base both of the states below begin with whole
+    be.run_shared([qs(ROOT)])                   # the first branch: falls back to the base and continues it
+    assert be.state_cache.stats()["prefix_hits"] == 1
+    other = ROOT[:32] + [51] * 16               # a second branch off that same base
+    got = be.run_shared([qs(other)])
+    assert max_dp(got, plain.run_shared([qs(other)[:2]])) < 1e-5
+    assert be.state_cache.stats()["prefix_hits"] == 2
+
+
+def test_a_growing_state_replaces_its_entry_when_the_one_passed_over_differs_inside_it(monkeypatch, tmp_path):
+    """Given an entry passed over during the search that differs from the state inside the entry the state continues,
+    when the state grows from that entry, then it replaces it, as a growing trace does: the entry passed over does not
+    branch off the continued one, so there is no branch point to keep."""
+    tiny_qwen35(tmp_path / "tiny")
+    be = gdn_backend(monkeypatch, tmp_path / "tiny", state_cache_gb=0.01)
+    be.state_cache.BLOCK = 16  # (256-token blocks in serving; the tiny model's states are short)
+    qs = lambda root: ([root + [20 + q, 30, 31] for q in range(3)], [[40, 41, 42]] * 3, len(root))  # noqa: E731
+    be.run_shared([qs(ROOT[:36] + [50] * 28)])  # differs from ROOT at token 36, inside the entry below
+    be.run_shared([qs(ROOT[:40])])              # the entry ROOT[:48] continues
+    be.run_shared([qs(ROOT[:48])])
+    assert be.state_cache.get(be.state_cache.key(ROOT[:40])) is None
+
+
+TEMPLATE =[1, 2, 3, 4, 5, 6, 7, 8, 9, 2, 3]  # 11 tokens: chat template, system prompt and the user header
 
 
 def test_prefix_cache_continues_the_template_state(monkeypatch, tmp_path):
@@ -540,6 +646,42 @@ def test_branches_continue_the_root_state(monkeypatch, tmp_path):
     be.fwd_sfx = lambda ids, pos, unit, plen, kv, st: sfx(ids, pos, unit, plen, kv,
                                                           [(torch.zeros_like(s), torch.zeros_like(c)) for s, c in st])
     assert max_dp(good, be.run_shared(GROUPS[:2])) > 1e-3
+
+
+def test_pass2_gathers_each_layers_roots_at_that_layer(monkeypatch, tmp_path):
+    """Pass 2 (forward_suffix) gathers a layer's root keys / values (attention) or state / tail (Gated DeltaNet) for
+    its rows when that layer runs, so only one layer's gathers are alive at a time; they were all gathered before
+    layer 0 and alive to the end (in a captured graph's pool too). The rows answer bit for bit as with every gather
+    made first."""
+    import weakref
+    tiny_qwen35(tmp_path / "tiny", layers=("linear_attention", "full_attention") * 3)
+    be = gdn_backend(monkeypatch, tmp_path / "tiny")
+    net, sfx = be.net, be.fwd_sfx
+    live, seen, on, calls = weakref.WeakSet(), [], [False], []
+    select = torch.Tensor.index_select
+
+    def tracked(self, *a, **k):
+        out = select(self, *a, **k)
+        if on[0]:
+            live.add(out)
+        return out
+
+    def traced(ids, pos, unit, plen, kv, st):
+        on[0] = True
+        try:
+            out = sfx(ids, pos, unit, plen, kv, st)
+        finally:
+            on[0] = False
+        first = ([(k.index_select(0, unit), v.index_select(0, unit)) for k, v in kv],  # (every gather made first)
+                 [(s.index_select(0, unit), c.index_select(0, unit)) for s, c in st])
+        calls.append((out, sfx(ids, pos, torch.arange(len(unit)), plen, *first)))
+        return out
+    monkeypatch.setattr(torch.Tensor, "index_select", tracked)
+    net.between = lambda j: seen.append(len(live)) if on[0] else None  # (called before each layer)
+    be.fwd_sfx = traced
+    be.run_shared(GROUPS)
+    assert calls and all(torch.equal(a, b) for a, b in calls)
+    assert len(seen) == 6 * len(calls) and max(seen) == 0  # (before: all 12 gathers alive from layer 0 on)
 
 
 def test_leaves_of_a_trie():
@@ -766,6 +908,83 @@ def test_eager_on_the_cpu_leaves_fla_alone(monkeypatch, tmp_path):
     assert EagerBackend(str(tmp_path / "tiny"), "float32", device="cpu").fla_configs is None
 
 
+# the functions transformers' Qwen3.5 layers call by name, each with the package whose kernel importing the model's
+# module binds it to when that package imports, and the package's name for it
+Q35_KERNELS = [("torch_chunk_gated_delta_rule", "fla", "chunk_gated_delta_rule"),
+               ("torch_recurrent_gated_delta_rule", "fla", "fused_recurrent_gated_delta_rule"),
+               ("causal_conv1d_fn", "causal_conv1d", "causal_conv1d_fn"),
+               ("causal_conv1d_update", "causal_conv1d", "causal_conv1d_update")]
+
+
+def bind_q35(monkeypatch, installed):
+    """transformers' Qwen3.5 module as its import leaves it: each function of Q35_KERNELS bound to its package's kernel
+    where flash-linear-attention and causal-conv1d import (installed: stubs, whose kernels fail on CPU tensors as
+    Triton does on a host without a GPU driver), else to transformers' torch version. -> the module."""
+    import sys
+    import types
+
+    from transformers.integrations.hub_kernels import use_kernel_func_from_hub_with_fallback
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as q35
+
+    def kernel(x, *a, **k):
+        if not x.is_cuda:
+            raise RuntimeError("0 active drivers ([]). There should only be one.")
+        return "kernel"
+    mods = {name: types.ModuleType(name) if installed else None
+            for name in ("fla", "fla.ops", "fla.ops.gated_delta_rule", "causal_conv1d")}
+    if installed:
+        mods["fla"].__version__, mods["fla"].ops = "0.5.2", mods["fla.ops"]
+        mods["fla.ops"].gated_delta_rule = mods["fla.ops.gated_delta_rule"]
+        for _, pkg, fn in Q35_KERNELS:
+            setattr(mods["fla.ops.gated_delta_rule" if pkg == "fla" else pkg], fn, kernel)
+    for name, m in mods.items():
+        monkeypatch.setitem(sys.modules, name, m)
+    for name, pkg, fn in Q35_KERNELS:
+        monkeypatch.setattr(q35, name, use_kernel_func_from_hub_with_fallback(fn, pkg)(
+            inspect.unwrap(getattr(q35, name))))
+    return q35
+
+
+def test_eager_on_the_cpu_answers_as_without_fla_where_fla_is_installed(monkeypatch, tmp_path):
+    """--mode eager --device cpu where flash-linear-attention (and causal-conv1d) are installed: transformers binds
+    Qwen3.5's Gated DeltaNet functions to their kernels when it imports the model, for CPU tensors too, and on a host
+    without a GPU Triton found no driver: every request failed. The engine runs transformers' torch versions off CUDA
+    whatever is installed, so the answers are those of a host without these packages, to the bit: prompts batched with
+    padding, and prompts prefilled in parts through the cache, the last part of one a single token (the decode-step
+    functions)."""
+    monkeypatch.setattr(engine_module.AutoTokenizer, "from_pretrained", lambda *a, **k: Tok())
+    tiny_qwen35(tmp_path / "tiny")
+    parts = GROUPS + [([ROOT[:17]], [[40, 41]])]  # in parts of 8 tokens: 8, 8 and 1
+
+    def answers(be, unbound=False):
+        if unbound:  # transformers' functions as bound without these packages, whatever the backend did
+            bind_q35(monkeypatch, installed=False)
+        out = be.run_shared(GROUPS)
+        be.CHUNK = 8
+        return out, be.run_shared(parts)
+
+    bind_q35(monkeypatch, installed=False)
+    want = answers(EagerBackend(str(tmp_path / "tiny"), "float32", device="cpu"), unbound=True)
+    q35 = bind_q35(monkeypatch, installed=True)
+    with pytest.raises(RuntimeError, match="0 active drivers"):  # (the stub is bound: transformers' own forward fails)
+        q35.torch_chunk_gated_delta_rule(*[torch.zeros(1, 2, 2, 8)] * 3, g=torch.zeros(1, 2, 2),
+                                         beta=torch.zeros(1, 2, 2))
+    assert answers(EagerBackend(str(tmp_path / "tiny"), "float32", device="cpu")) == want
+
+
+def test_eager_off_cuda_keeps_the_kernels_for_cuda_tensors(monkeypatch, tmp_path):
+    """What the CPU backend changes is decided per call, by the tensors' device: a CUDA tensor still reaches fla's
+    and causal-conv1d's kernels (an eager backend on CUDA in the same process runs as before)."""
+    import types
+    monkeypatch.setattr(engine_module.AutoTokenizer, "from_pretrained", lambda *a, **k: Tok())
+    tiny_qwen35(tmp_path / "tiny")
+    q35 = bind_q35(monkeypatch, installed=True)
+    be = EagerBackend(str(tmp_path / "tiny"), "float32", device="cpu")
+    assert gdn_module.torch_kernels_off_cuda(be.model) == 0  # (replaced once, by the backend)
+    for name, _, _ in Q35_KERNELS:
+        assert getattr(q35, name)(types.SimpleNamespace(is_cuda=True), None, None) == "kernel"
+
+
 # the fla kernels basal's Qwen3.5 passes launch (the forward of the Gated DeltaNet rule, the convolution, the l2 norm)
 PASS_KERNELS = ["fla.modules.conv.triton.kernels.causal_conv1d_fwd_kernel", "fla.modules.l2norm.l2norm_fwd_kernel",
                 "fla.ops.common.chunk_delta_h.chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
@@ -899,3 +1118,7 @@ def test_vllm_deterministic_preset_refused_for_qwen35_before_download(monkeypatc
                                     "deterministic"]))
     with pytest.raises(RuntimeError, match="loading the weights"):  # the default preset goes on to load
         Server(parser().parse_args(["--model", "Remek/basal-omni-pico", "--mode", "vllm"]))
+
+def test_recurrent_backend_refuses_whole_root_matching_before_loading():
+    with pytest.raises(ValueError, match="attention graph backend"):
+        GDNGraphBackend("no-weights-needed", state_cache_match="whole")

@@ -134,10 +134,10 @@ def test_growing_and_edited_states_reuse_the_cached_prefix():
     s2 = s1 + [rnd.randrange(3, 50) for _ in range(9)]                  # the trace grows
     check(be, requests(rnd, s2, 2))
     st = be.state_cache.stats()
-    assert st["prefix_hits"] >= 1 and st["entries"] == 1               # s2 replaced s1
+    assert st["prefix_hits"] == 1 and st["entries"] == 1               # s2 replaced s1
     s3 = s2[:22] + [rnd.randrange(3, 50) for _ in range(15)]            # edited after token 22
     check(be, requests(rnd, s3, 1))
-    assert be.state_cache.stats()["prefix_hits"] >= 2 and be.state_cache.stats()["entries"] == 2
+    assert be.state_cache.stats()["prefix_hits"] == 2 and be.state_cache.stats()["entries"] == 2
 
 
 def test_block_fp8_serves_without_the_state_cache(capsys):
@@ -176,6 +176,83 @@ def test_states_are_continued_under_the_launch_lock_only_with_the_flag(monkeypat
     assert held == [lock] and be.state_cache.stats()["prefix_hits"] == 1
 
 
+def test_state_cache_dir_is_refused_off_posix(monkeypatch, tmp_path):
+    """--state-cache-dir needs POSIX file owners, modes, locks and directory descriptors: where they are missing
+    (Windows) basal-serve refuses it at option validation, before the model loads, and the disk tier itself too."""
+    import basal.server as server_module
+    from basal import state_disk
+    from basal.server import Server, parser
+    monkeypatch.setattr(server_module, "state_disk_supported", lambda: False)
+    monkeypatch.setattr("basal.engine.AutoTokenizer.from_pretrained", lambda *a, **k: pytest.fail("loaded first"))
+    with pytest.raises(SystemExit, match=r"needs a POSIX system \(Linux, macOS\); on Windows run without it"):
+        Server(parser().parse_args(["--mode", "fast", "--state-cache-gb", "4", "--state-cache-dir",
+                                    str(tmp_path / "d")]))
+    monkeypatch.setattr(state_disk, "fcntl", None)
+    assert not state_disk.supported()
+    with pytest.raises(ValueError, match=r"needs a POSIX system \(Linux, macOS\)"):
+        state_disk.DiskTier(tmp_path / "d", 1 << 20, "sig", lambda t: b"k" * 16, lambda t: [], lambda n, kv: None)
+    assert not (tmp_path / "d").exists()
+
+
+SHARING_OFF = ": with --orders 1 and --soam off the engine shares no prefix, so it caches none"
+
+
+def built_server(monkeypatch, tmp_path, args, name="GraphBackend"):
+    """basal-serve's start-up with these arguments up to its engine (name in basal.server), which is not built ->
+    (the engine's keyword arguments, the warnings printed that a flag is not used)."""
+    import io
+    import json
+    from contextlib import redirect_stdout
+
+    import basal.server as server_module
+
+    class Built(Exception):
+        pass
+
+    def backend(md, dtype, quant=None, compile=False, **kw):
+        raise Built(kw)
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama"}), encoding="utf-8")
+    monkeypatch.setattr(server_module, "resolve", lambda *_, **__: tmp_path)
+    monkeypatch.setattr(server_module, name, backend)
+    out = io.StringIO()
+    with redirect_stdout(out), pytest.raises(Built) as e:
+        server_module.Server(server_module.parser().parse_args(["--model", "m"] + args))
+    return e.value.args[0], [ln for ln in out.getvalue().splitlines() if "not used" in ln]
+
+
+@pytest.mark.parametrize("flags, named", [
+    (["--state-cache-gb", "4"], "--state-cache-gb is"),
+    (["--prefix-cache", "on"], "--prefix-cache is"),
+    (["--state-cache-gb", "4", "--prefix-cache", "on"], "--state-cache-gb and --prefix-cache are"),
+    (["--state-cache-gb", "4", "--state-cache-dir", "DIR"], "--state-cache-gb and --state-cache-dir are"),
+    (["--state-cache-gb", "4", "--prefix-cache", "on", "--state-cache-dir", "DIR"],
+     "--state-cache-gb, --prefix-cache and --state-cache-dir are"),
+])
+def test_caches_without_prefix_sharing_are_named(monkeypatch, tmp_path, flags, named):
+    """--orders 1 with --soam off: the graph engine shares no prefix, so it caches no state or prefix; basal-serve
+    names the cache flags given in one start-up line, before the engine is built. With prefix sharing on (SOAM, or two
+    option orders) nothing is printed. They used to be dropped silently."""
+    flags = [str(tmp_path / "states") if f == "DIR" else f for f in flags]
+    for sharing, shared in ((["--orders", "1", "--soam", "off"], False), (["--orders", "1", "--soam", "on"], True),
+                            (["--orders", "2", "--soam", "off"], True)):
+        kw, lines = built_server(monkeypatch, tmp_path, ["--mode", "fast"] + sharing + flags)
+        assert kw["shared"] is shared
+        assert lines == ([] if shared else [f"basal: warning: {named} not used{SHARING_OFF}"])
+    kw, lines = built_server(monkeypatch, tmp_path, ["--mode", "fast", "--orders", "1", "--soam", "off"])
+    assert lines == []  # (no cache flag given)
+
+
+def test_a_state_cache_in_the_early_exit_engine_is_named(monkeypatch, tmp_path):
+    """--mode fast-exit keeps no state cache: --state-cache-gb is named in one start-up warning (not refused, so a 2.8
+    start command keeps starting); without it nothing is printed."""
+    kw, lines = built_server(monkeypatch, tmp_path, ["--mode", "fast-exit", "--state-cache-gb", "4"],
+                             "ExitGraphBackend")
+    assert "state_cache_gb" not in kw
+    assert lines == ["basal: warning: --state-cache-gb is not used: the early-exit engine (--mode fast-exit) keeps no "
+                     "state cache"]
+    assert built_server(monkeypatch, tmp_path, ["--mode", "fast-exit"], "ExitGraphBackend")[1] == []
+
+
 def test_state_cache_lock_flag():
     from basal.server import Server, parser
     assert parser().parse_args([]).state_cache_lock == "off"
@@ -184,6 +261,62 @@ def test_state_cache_lock_flag():
         Server(parser().parse_args(["--mode", "fast", "--state-cache-lock", "on"]))
     with pytest.raises(SystemExit, match="--state-cache-lock on needs --state-cache-gb"):
         Server(parser().parse_args(["--mode", "eager", "--state-cache-gb", "4", "--state-cache-lock", "on"]))
+
+
+@pytest.mark.parametrize("qwen35", [False, True])
+def test_compiled_calls_run_beside_a_compile_in_another_thread(tmp_path, qwen35):
+    """A graph engine calls compiled functions from several threads (two engine calls in flight, the lanes) while one
+    of them may compile (a cached state continued at a new length, a shape no graph has). torch 2.11's FX tracing flag,
+    which AOTAutograd sets while it traces a new graph, is one for the whole process, and while it was set Dynamo
+    refused every other thread's compiled calls ("FX to symbolically trace a dynamo-optimized function"): the rare
+    HTTP 500 under --mode fast with --state-cache-gb. A graph engine (Llama / Gemma 4, Qwen3.5) lets those calls run
+    their compiled code, without a lock: none fails beside a compile loop, and each gives the same result."""
+    import json
+    import threading
+    import types
+
+    import torch._dynamo
+    if qwen35:
+        (tmp_path / "config.json").write_text(json.dumps(
+            {"model_type": "qwen3_5_text", "layer_types": ["linear_attention", "full_attention"]}))
+    with torch._dynamo.config.patch(force_compile_during_fx_trace=False):  # as in a new process (undone after)
+        try:
+            GraphBackend(str(tmp_path))  # no model there: it stops after the process-wide settings
+        except Exception:
+            pass
+        forced = torch._dynamo.config.force_compile_during_fx_trace
+
+        @torch.compile(backend="aot_eager")
+        def warm(x):
+            return torch.sin(x) * 2 + 1
+
+        x = torch.randn(64)
+        ref = warm(x).clone()
+        done, results = threading.Event(), []
+
+        def calls():
+            while not done.is_set():
+                try:
+                    results.append(torch.equal(warm(x), ref))
+                except RuntimeError as e:
+                    results.append(str(e))
+
+        def new(y):
+            return torch.cos(y) * 2 - y
+
+        t = threading.Thread(target=calls)
+        t.start()
+        try:
+            for i in range(4):  # a new code object each time, so a new graph: AOTAutograd traces it with torch.fx
+                code = new.__code__.replace(co_name=f"new{i}")
+                torch.compile(types.FunctionType(code, new.__globals__, closure=new.__closure__),
+                              backend="aot_eager")(torch.randn(8))
+        finally:
+            done.set()
+            t.join()
+    failed = [r for r in results if r is not True]
+    assert results and not failed, f"{len(failed)} of {len(results)} calls failed: {failed[:1]}"
+    assert forced  # (this loop fails no call on torch 2.13; set there all the same)
 
 
 def test_longest_chooses_best_cached_prefix():
@@ -366,15 +499,158 @@ def test_longest_gives_an_8bit_entry_in_its_dtype_to_usable_and_the_caller():
 
 def test_longest_takes_usable_and_use_together():
     """#56's usable() and #50's use() in one lookup: usable() rejects a match the caller's keys / values cannot continue,
-    the next-longest one is returned, and a prefix hit is counted only when use(key) says the caller continues it."""
+    the next-longest one is returned, and a prefix hit is counted only when use(key, m, n) says the caller reuses
+    it."""
     c = StateCache(1 << 30)
     base = list(range(600))
     long_, short = base + list(range(1000, 1300)), base + list(range(2000, 2100))
     for toks in (long_, short):
         c.put(c.key(toks), [(torch.zeros(1, len(toks), 4), torch.zeros(1, len(toks), 4))], tokens=toks)
     query = long_[:700] + [7] * 50
-    found = c.longest(query, usable=lambda kv, m, n: n != len(long_), use=lambda key: False)
+    found = c.longest(query, usable=lambda kv, m, n: n != len(long_), use=lambda *_: False)
     assert found is not None and found[0] == c.key(short) and found[2] == 600 and c.prefix_hits == 0
-    found = c.longest(query, usable=lambda kv, m, n: True, use=lambda key: True)
+    found = c.longest(query, usable=lambda kv, m, n: True, use=lambda *_: True)
     assert found[0] == c.key(long_) and found[2] == 700 and c.prefix_hits == 1
     assert c.longest(query)[0] == c.key(long_) and c.prefix_hits == 2
+
+
+def test_shortened_gemma_cache_checks_actual_retained_history():
+    from types import SimpleNamespace
+    from basal.engine import GraphBackend
+
+    gemma = SimpleNamespace(window=512, kv_lens=lambda n: [min(n, 768), n])
+    be = SimpleNamespace(gemma=gemma)
+    full = torch.zeros(1, 720, 2)
+    partial = full[:, 132:]
+    kv = [(partial, partial), (full, full)]
+    assert GraphBackend._usable(be, kv, 300, 720) == 0
+    assert GraphBackend._usable(be, kv, 644, 720) == 644
+    assert GraphBackend._usable(be, [(full, full)] * 2, 300, 720) == 300
+
+
+def test_deep_prefix_trie_readouts_and_parents():
+    from basal.engine import GraphBackend
+    import sys
+    size = 140
+    old = sys.getrecursionlimit()
+    rows = [[7] * n for n in range(1, size + 1)]
+    try:
+        sys.setrecursionlimit(125)
+        ids, pos, _, readouts, parents = GraphBackend._pack(rows)
+    finally:
+        sys.setrecursionlimit(old)
+    assert ids == rows[-1] and pos == list(range(size))
+    assert parents == list(range(-1, size - 1))
+    assert readouts == list(range(size))
+
+
+def test_whole_state_matching_preserves_exact_hits_and_recomputes_edited_roots():
+    rnd = random.Random(821)
+    backend = Stub(tiny())
+    backend.state_cache = StateCache(1e9)
+    backend.state_cache.BLOCK = 4
+    backend.state_cache_match = "whole"
+    state = [1] + [rnd.randrange(3, 50) for _ in range(30)]
+    edited = state[:-2] + [42, 43]
+    first = requests(rnd, state, 1)
+    changed = requests(rnd, edited, 1)
+    backend.run_shared(first)
+    actual = backend.run_shared(changed)
+    assert backend.state_cache.stats()["prefix_hits"] == 0
+    assert backend.state_cache.stats()["entries"] == 2
+    assert backend.run_shared(changed) == actual
+    assert backend.state_cache.stats()["hits"] >= 1
+
+
+def test_use_receives_the_match_and_counts_only_a_reused_prefix():
+    c = StateCache(1 << 30)
+    long_ = list(range(700))
+    c.put(c.key(long_), [(torch.zeros(1, len(long_), 4), torch.zeros(1, len(long_), 4))], tokens=long_)
+    root = long_[:600]
+    seen = []
+    found = c.longest(root, use=lambda *a: seen.append(a) or False)
+    assert found is not None and found[0] == c.key(long_) and found[2] == 600 and found[3] == 700
+    assert seen == [(c.key(long_), 600, 700)]
+    assert c.prefix_hits == 0
+    assert c.longest(root, use=lambda *_: True) is not None and c.prefix_hits == 1
+    assert c.longest(root) is not None and c.prefix_hits == 2
+
+
+def test_a_root_a_cached_state_holds_whole_is_reused_without_a_forward():
+    """A root a longer cached state holds whole has no tokens left to extend, so _continue copies the entry's keys
+    and values and runs no forward of its own: every readout still equals a separate forward of its prompt, only
+    pass 2 runs, and the reuse is counted."""
+    rnd = random.Random(3)
+    be = Stub(tiny())
+    be.state_cache = StateCache(1e9)
+    be.state_cache.BLOCK = 4
+    long_ = [1] + [rnd.randrange(3, 50) for _ in range(39)]
+    check(be, requests(rnd, long_, 1))
+    assert be.state_cache.stats()["prefix_hits"] == 0
+    found, longest = [], be.state_cache.longest
+    be.state_cache.longest = lambda *a, **k: found.append(longest(*a, **k)) or found[-1]
+    seen = len(be.replays)
+    check(be, requests(rnd, long_[:20], 1))
+    # the engine's own lookup found the 40-token entry and matched the 20-token root whole
+    assert [(m, n) for _, _, m, n in found] == [(20, 40)]
+    assert all(kind == "tree" for kind, _, _ in be.replays[seen:])  # pass 2 only: the root came from the entry
+    assert be.state_cache.stats()["prefix_hits"] == 1
+
+
+def test_units_of_one_call_about_one_root_copy_the_cached_state_once():
+    """Several units of one call whose roots are the same state: the first copies it out of the longer entry, the
+    rest take what it cached, so one copy and one prefix hit serve them all. longest() returns the longer entry for
+    every one of them -- it matches the root whole and was indexed first -- so the root is matched by key instead."""
+    rnd = random.Random(3)
+    be = Stub(tiny())
+    be.state_cache = StateCache(1e9)
+    be.state_cache.BLOCK = 4
+    long_ = [1] + [rnd.randrange(3, 50) for _ in range(39)]
+    check(be, requests(rnd, long_, 1))
+    copies, cont = [], be._continue
+    be._continue = lambda tokens, prefix=None, m=0: copies.append((len(tokens), m)) or cont(tokens, prefix, m)
+    check(be, requests(rnd, long_[:20], 3))                        # six units, every one about the 20-token root
+    assert copies == [(20, 20)]
+    assert be.state_cache.stats()["prefix_hits"] == 1              # one reuse for the six of them, not six
+
+
+def test_gemma_falls_back_to_a_continuable_entry_from_one_holding_the_root_whole(monkeypatch):
+    """Gemma 4 cannot copy a root a longer entry holds whole (its sliding layers hold fewer tokens than a root of
+    that length keeps), so that entry is rejected during the search and the shorter entry the root can continue is
+    used instead of running the whole root again. The entry it falls back to is a branch point of the one passed
+    over, so it is kept rather than replaced."""
+    from tests.test_gemma4_graph import Stub as GemmaStub, tiny as gemma_tiny
+
+    be = GemmaStub(gemma_tiny("e4b", torch.float32))
+    root = [1] + [3 + i % 40 for i in range(119)]                  # 120 tokens: under window + MARGIN, so no
+    whole = root + [61] * 80                                       # sliding layer of either entry drops a token
+    short = root[:40]
+    cache = be.state_cache = StateCache(1 << 24)
+    cache.BLOCK = 4
+    for state in (whole, short):                                   # the longer entry is indexed first
+        cache.put(cache.key(state), be._continue(state)[0], tokens=state)
+    assert cache.longest(root)[2] == len(root) and be._usable(cache.get(cache.key(whole)), len(root), len(whole))
+    calls, cont = [], be._continue
+    monkeypatch.setattr(be, "_continue", lambda t, prefix=None, m=0: calls.append(m) or cont(t, prefix, m))
+    check(be, [([root + [10, 11]], [[10, 11]], len(root))])
+    assert calls == [len(short)]                                   # continued the 40-token entry, no full rerun
+    assert cache.get(cache.key(short)) is not None                 # kept: `whole` branches off it
+
+
+def test_gemma_replaces_its_entry_when_the_one_passed_over_differs_inside_it():
+    """Given an entry passed over during the search (its sliding layers no longer reach back to the match) that
+    differs from the root inside the entry the root continues, when the root grows from that entry, then it replaces
+    it, as a growing trace does: the entry passed over does not branch off the continued one."""
+    from tests.test_gemma4_graph import Stub as GemmaStub, tiny as gemma_tiny
+
+    be = GemmaStub(gemma_tiny("e4b", torch.float32))
+    be.gemma.MARGIN = 3                                            # sliding layers keep window 5 + MARGIN 3 tokens
+    root = [1] + [3 + i % 40 for i in range(51)]                   # 52 tokens
+    continued = root[:42]
+    passed = root[:41] + [61] * 20                                 # differs from root at 41, inside `continued`
+    cache = be.state_cache = StateCache(1 << 24)
+    cache.BLOCK = 4
+    for state in (passed, continued):                              # the entry passed over is indexed first
+        cache.put(cache.key(state), be._continue(state)[0], tokens=state)
+    check(be, [([root + [10, 11]], [[10, 11]], len(root))])
+    assert cache.get(cache.key(continued)) is None
